@@ -3,6 +3,8 @@ data/
 *.log
 *.tsv
 *.lock
+routes.json
+.routes-*
 
 # Локальная конфигурация и переменные окружения
 .env

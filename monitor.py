@@ -4,12 +4,14 @@ import argparse
 import csv
 import fcntl
 import ipaddress
+import json
 import os
 from datetime import datetime
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 PROJECT_DIR = Path(__file__).resolve().parent
 HOSTNAME = re.compile(r'(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
@@ -86,6 +88,40 @@ def save_new(rows):
         os.fsync(file.fileno())
 
 
+def load_routes():
+    if not ROUTES.exists():
+        return {}
+    with ROUTES.open(encoding='utf-8') as file:
+        routes = json.load(file)
+    if not isinstance(routes, dict):
+        raise ValueError('Некорректный формат состояния маршрутов')
+    for domain, addresses in routes.items():
+        if not isinstance(addresses, dict):
+            raise ValueError(f'Некорректное состояние маршрутов для {domain}')
+        for state in addresses.values():
+            if (not isinstance(state, dict) or set(state) != {'interface', 'error'}
+                    or not (state['interface'] is None or isinstance(state['interface'], str))
+                    or not isinstance(state['error'], bool)):
+                raise ValueError(f'Некорректное состояние маршрутов для {domain}')
+    return routes
+
+
+def save_routes(routes):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=ROUTES.parent,
+                                         prefix='.routes-', delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(routes, file, ensure_ascii=False, indent=2)
+            file.write('\n')
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, ROUTES)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def notify(title, message):
     try:
         result = command(['notify-send', '--app-name=Мониторинг DNS', title, message], 5)
@@ -117,13 +153,15 @@ def main():
             if not domains:
                 raise ValueError('Список доменов пуст')
             seen = known_pairs()
+            routes = load_routes()
         except (OSError, ValueError, csv.Error) as error:
             log(f'Ошибка подготовки: {error}')
-            notify('Ошибка мониторинга DNS', 'Не удалось прочитать домены или историю. Подробности в журнале.')
+            notify('Ошибка мониторинга DNS', 'Не удалось прочитать домены, историю или состояние маршрутов. Подробности в журнале.')
             return 1
 
         new_rows = []
         failures = []
+        route_events = []
         for domain in domains:
             try:
                 addresses = dns(domain)
@@ -136,6 +174,20 @@ def main():
                 interface, detail = route(address)
                 log(f'{domain} {address}: маршрут {detail}')
                 pair = (domain, address)
+                previous = routes.setdefault(domain, {}).get(address)
+                if interface == 'не определён':
+                    if previous is None or not previous['error']:
+                        route_events.append(f'{domain} {address}: ошибка определения маршрута')
+                    routes[domain][address] = {
+                        'interface': previous['interface'] if previous else None, 'error': True}
+                else:
+                    if previous is not None:
+                        old = previous['interface']
+                        if old is not None and old != interface:
+                            route_events.append(f'{domain} {address}: {old} → {interface}')
+                        elif previous['error']:
+                            route_events.append(f'{domain} {address}: маршрут снова определён ({interface})')
+                    routes[domain][address] = {'interface': interface, 'error': False}
                 if pair not in seen:
                     new_rows.append((stamp(), domain, address, interface))
                     seen.add(pair)
@@ -153,6 +205,19 @@ def main():
             notify(f'Новые IP: {len(new_rows)}', preview + '\nПроверьте файл new-ips.tsv.')
         if failures:
             notify('Ошибка DNS', f'Нет ответа для {len(failures)} доменов. Предыдущие записи сохранены; подробности в журнале.')
+        try:
+            save_routes(routes)
+        except OSError as error:
+            log(f'Ошибка записи состояния маршрутов: {error}')
+            notify('Ошибка мониторинга DNS', 'Состояние маршрутов не сохранено. Подробности в журнале.')
+            return 1
+        if route_events:
+            for event in route_events:
+                log(f'Изменение состояния маршрута: {event}')
+            preview = '\n'.join(route_events[:5])
+            if len(route_events) > 5:
+                preview += f'\nЕщё событий: {len(route_events) - 5}'
+            notify(f'Изменения маршрутов: {len(route_events)}', preview + '\nПодробности в журнале.')
         log(f'Проверка завершена: доменов {len(domains)}, новых пар {len(new_rows)}, ошибок DNS {len(failures)}')
         return 1 if failures else 0
 
@@ -169,4 +234,5 @@ if __name__ == '__main__':
     FOUND = args.data_dir / 'new-ips.tsv'
     LOG = args.data_dir / 'monitor.log'
     LOCK = args.data_dir / '.monitor.lock'
+    ROUTES = args.data_dir / 'routes.json'
     raise SystemExit(main())
